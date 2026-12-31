@@ -1,6 +1,6 @@
 [package]
 name = "titan"
-version = "1.0.0"
+version = "1.0.1"
 description = "Titan — Floating Offline Siri-Style Live Dictation Orb by Valhalla / AstroMHGN"
 authors = ["Valhalla (AstroMHGN)"]
 edition = "2024"

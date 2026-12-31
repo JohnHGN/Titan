@@ -17,6 +17,19 @@ const ORB_MIN_PX = 32;
 const ORB_MAX_PX = 84;
 const ORB_DEFAULT_PX = 48;
 
+window.addEventListener("error", (e) => {
+  void invoke("log_frontend_error", {
+    source: "settings",
+    message: e.message || String(e.error || "unknown error"),
+  }).catch(() => undefined);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  void invoke("log_frontend_error", {
+    source: "settings/promise",
+    message: String(e.reason || "unhandled rejection"),
+  }).catch(() => undefined);
+});
+
 const ICONS = {
   mic: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
   globe: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18"/></svg>`,
@@ -45,7 +58,7 @@ const DEFAULT_CONFIG: AppConfig = {
   voice_stop_command_enabled: false,
   sound_cues_enabled: true,
   sound_cues_volume: 0.45,
-  wake_word_enabled: false,
+  wake_word_enabled: true,
   wake_word_auto_stop_secs: 6,
   microphone: null,
   hotkey: "Alt+Space",
@@ -60,7 +73,7 @@ const DEFAULT_CONFIG: AppConfig = {
   orb_y: null,
 };
 
-let appVersion = "1.0.0";
+let appVersion = "1.0.1";
 let config: AppConfig = { ...DEFAULT_CONFIG };
 let models: ModelStatus = {
   vad_ready: false,

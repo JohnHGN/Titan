@@ -367,9 +367,24 @@ export class TitanOrbRenderer {
   private rafId: number | null = null;
   private startTs = performance.now();
   private lastTs = performance.now();
+  private contextLost = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.gl = null;
+      this.program = null;
+      this.vao = null;
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      this.contextLost = false;
+      if (!this.initWebGL2()) {
+        this.ctx2d = canvas.getContext("2d");
+      }
+      this.resize();
+    });
     if (!this.initWebGL2()) {
       console.warn("WebGL2 unavailable; falling back to Canvas2D orb renderer");
       this.ctx2d = canvas.getContext("2d");
@@ -560,6 +575,7 @@ export class TitanOrbRenderer {
   }
 
   private render(timeSec: number): void {
+    if (this.contextLost) return;
     const rad = this.getSphereNdcRadius();
 
     if (this.gl && this.program && this.vao) {

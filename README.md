@@ -9,12 +9,12 @@
 
 *طراحی و توسعه توسط **Valhalla (AstroMHGN)***
 
-[![Version](https://img.shields.io/badge/release-v1.0.0-12D6B8?style=flat-square)](https://github.com/JohnHGN/Titan/releases/tag/v1.0.0)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0C1B24?style=flat-square)](https://github.com/JohnHGN/Titan/releases/tag/v1.0.0)
+[![Version](https://img.shields.io/badge/release-v1.0.1-12D6B8?style=flat-square)](https://github.com/JohnHGN/Titan/releases/tag/v1.0.1)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0C1B24?style=flat-square)](https://github.com/JohnHGN/Titan/releases/tag/v1.0.1)
 [![Offline](https://img.shields.io/badge/privacy-100%25%20Offline-10B981?style=flat-square)](#)
 
-[دانلود نسخه نصبی (Installer)](https://github.com/JohnHGN/Titan/releases/download/v1.0.0/Titan-v1.0.0-Setup-Win64.exe) •
-[دانلود نسخه پرتابل (Portable ZIP)](https://github.com/JohnHGN/Titan/releases/download/v1.0.0/Titan-v1.0.0-Portable-Win64.zip) •
+[دانلود نسخه نصبی (Installer)](https://github.com/JohnHGN/Titan/releases/download/v1.0.1/Titan-v1.0.1-Setup-Win64.exe) •
+[دانلود نسخه پرتابل (Portable ZIP)](https://github.com/JohnHGN/Titan/releases/download/v1.0.1/Titan-v1.0.1-Portable-Win64.zip) •
 [وب‌سایت رسمی](https://www.Valhallahq.ir) •
 [کانال تلگرام](https://t.me/valhalla_hq) •
 [پشتیبانی](https://t.me/Valhalla_Guard)
@@ -27,7 +27,7 @@
 
 **تایتان (Titan)** یک گوی شناور شیشه‌ای (`Liquid Glass`) و مینیمال روی دسکتاپ ویندوز است که با الهام از قمر زحل طراحی شده و امکان **تایپ صوتی زنده، دقیق و کاملاً آفلاین** را بدون نیاز به اینترنت و بدون پریدن فوکوس داخل هر برنامه‌ای (Notepad، تلگرام، کروم، ورد، VS Code و...) فراهم می‌کند.
 
-### قابلیت‌های کلیدی `v1.0.0`
+### قابلیت‌های کلیدی `v1.0.1`
 - **۱۰۰٪ آفلاین و رایگان:** پس از دریافت اولیه مدل‌های صوتی در اولین اجرا، تمام پردازش صدا بدون ارسال هیچ داده‌ای به سرور انجام می‌شود.
 - **فعال‌سازی صوتی با گفتن «تایتان» (Wake Word):** شنیدار کم‌مصرف آفلاین (مبتنی بر VAD)؛ کافیست بگویید **«تایتان»** یا **«Titan»** تا دیکته به‌صورت خودکار شروع شود بدون آنکه کلمه «تایتان» تایپ شود (همراه با توقف خودکار قابل تنظیم پس از سکوت).
 - **پشتیبانی کامل فارسی و انگلیسی بدون وابستگی به زبان کیبورد:** حتی زمانی که کیبورد ویندوز روی انگلیسی است، فارسی و نیم‌فاصله دقیق تایپ می‌شوند — و برعکس. سازگار کامل با **Windows 11 Notepad (WinUI RichEdit)**.
@@ -54,7 +54,7 @@
 
 **Titan** is a lightweight, frameless, always-on-top **Liquid Glass** floating dictation orb for **Windows 10/11 (64-bit)** built with **Tauri v2 (Rust + TypeScript + WebGL2)**. Click the orb (or say **"Titan"**) and speak naturally in **Persian (`FA`)** or **English (`EN`)** — recognized text streams straight into whichever input field holds focus, **100% offline** with zero focus stealing.
 
-### Key Highlights (`v1.0.0`)
+### Key Highlights (`v1.0.1`)
 - **Hands-Free Wake Word (`"تایتان"` / `"Titan"`):** Low-CPU offline Silero VAD standby triggers live dictation without leaking the wake phrase into your text field (supports trailing speech in the same breath + configurable silence auto-stop).
 - **Keyboard-Layout Independent Unicode Injection:** Atomic clipboard-preserving paste for Persian/non-ASCII text guarantees flawless output in **Windows 11 Notepad**, Telegram, Word, Chrome, and VS Code.
 - **Instant Bilingual Switching (`FA` / `EN` / `Auto`):** Switch instantaneously in RAM via right-click menu, middle-click, system tray, or `Alt+Shift+L`.
@@ -63,8 +63,8 @@
 - **Installer & Portable Modes:** Drop `portable.flag` beside `Titan.exe` to keep models and settings inside `./data/`.
 
 ### Downloads
-- **Windows Installer (`x64`):** [Titan-v1.0.0-Setup-Win64.exe](https://github.com/JohnHGN/Titan/releases/download/v1.0.0/Titan-v1.0.0-Setup-Win64.exe)
-- **Windows Portable (`x64`):** [Titan-v1.0.0-Portable-Win64.zip](https://github.com/JohnHGN/Titan/releases/download/v1.0.0/Titan-v1.0.0-Portable-Win64.zip)
+- **Windows Installer (`x64`):** [Titan-v1.0.1-Setup-Win64.exe](https://github.com/JohnHGN/Titan/releases/download/v1.0.1/Titan-v1.0.1-Setup-Win64.exe)
+- **Windows Portable (`x64`):** [Titan-v1.0.1-Portable-Win64.zip](https://github.com/JohnHGN/Titan/releases/download/v1.0.1/Titan-v1.0.1-Portable-Win64.zip)
 
 ### Build from Source
 Requirements: Rust `1.92+`, Node.js `20+`, MSVC Build Tools 2022, Inno Setup 6 (for installer).

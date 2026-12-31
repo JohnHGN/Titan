@@ -17,6 +17,20 @@ import type {
 const DRAG_THRESHOLD_PX = 5;
 const ORB_CANVAS_FIXED = 128;
 
+// Global crash-proof error forwarding to Rust's rotating titan.log
+window.addEventListener("error", (e) => {
+  void invoke("log_frontend_error", {
+    source: "orb",
+    message: e.message || String(e.error || "unknown error"),
+  }).catch(() => undefined);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  void invoke("log_frontend_error", {
+    source: "orb/promise",
+    message: String(e.reason || "unhandled rejection"),
+  }).catch(() => undefined);
+});
+
 async function init() {
   const canvas = document.getElementById("orb-canvas") as HTMLCanvasElement | null;
   const root = document.getElementById("orb-root");
@@ -64,7 +78,7 @@ async function init() {
     configuredMode = status.config.language;
     effectiveLang = status.config.language === "en" ? "en" : "fa";
     renderer.setEnglishMode(effectiveLang === "en");
-    renderer.setWakeStandby(status.config.wake_word_enabled);
+    renderer.setWakeStandby(status.standby_mic_active);
     renderer.setSizes(status.config.orb_size, ORB_CANVAS_FIXED);
     currentPhase = status.downloading ? "downloading" : status.listening ? "listening" : "idle";
     renderer.setPhase(currentPhase);
@@ -141,7 +155,6 @@ async function init() {
     const cfg = event.payload;
     renderer.setSizes(cfg.orb_size, ORB_CANVAS_FIXED);
     cues.configure(cfg.sound_cues_enabled, cfg.sound_cues_volume);
-    renderer.setWakeStandby(cfg.wake_word_enabled);
     configuredMode = cfg.language;
     if (cfg.language === "en" || cfg.language === "fa") {
       effectiveLang = cfg.language;

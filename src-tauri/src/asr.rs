@@ -4,7 +4,7 @@ use crate::injector::LiveInjector;
 use crate::model_manager::{is_lid_cached, is_pack_cached, lid_path, pack_path, vad_path};
 use crate::text_processor::process_text;
 use crate::voice_commands::{parse_trailing_command, VoiceAction};
-use crate::wake_word::{match_wake_word, PcmRingBuffer, WAKE_RING_CAPACITY};
+use crate::wake_word::{match_wake_word, PcmRingBuffer, WAKE_HARD_CAP_SAMPLES, WAKE_RING_CAPACITY};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -18,14 +18,16 @@ use tinyasr::{Event, Models, Options, Session, Transcription, Vad, VadState, Wor
 const LID_DETECT_SAMPLES: usize = 12_800;
 const LID_MAX_SAMPLES: usize = 25_600; // 1.6 s fallback ceiling
 
-/// Silero VAD standby tuning (near-zero idle CPU).
+/// Responsive Silero VAD wake-word standby tuning (~0-1% idle CPU).
 const VAD_CHUNK_SAMPLES: usize = 512; // 32 ms @ 16 kHz
-const VAD_SPEECH_PROB: f32 = 0.55;
-const WAKE_PRE_ROLL_SAMPLES: usize = 5_600; // 0.35 s before onset so leading 'ت' is preserved
-const WAKE_END_SILENCE_CHUNKS: usize = 13; // ~0.42 s silence triggers wake check
-const WAKE_MAX_SPEECH_SAMPLES: usize = 28_800; // 1.8 s cap for "تایتان سلام چطوری" in one breath
-const WAKE_MIN_SPEECH_SAMPLES: usize = 4_800; // >= 0.30 s
-const WAKE_COOLDOWN: Duration = Duration::from_millis(1500);
+const VAD_SPEECH_PROB: f32 = 0.38; // responsive (0.35-0.45) for normal desktop mics
+const WAKE_PRE_ROLL_SAMPLES: usize = 6_400; // 400 ms before onset so "تای..." / "Ti..." never clips
+const WAKE_MIN_SPEECH_SAMPLES: usize = 3_200; // 200 ms minimum voiced speech
+const WAKE_END_SILENCE_CHUNKS: usize = 12; // 384 ms silence ends isolated wake word
+const WAKE_MAX_SPEECH_SAMPLES: usize = 28_800; // 1.8 s max wake window
+const WAKE_ZERO_PAD_SAMPLES: usize = 6_400; // 400 ms trailing zero silence forces full ASR flush
+const WAKE_PARTIAL_CHECK_INTERVAL: usize = 5; // check live partial every ~160 ms of speech
+const WAKE_COOLDOWN: Duration = Duration::from_millis(1200); // 1.2 s post-stop cooldown
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,11 +49,8 @@ pub struct StateEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveLangEvent {
-    /// Configured mode: `"fa"` | `"en"` | `"auto"`.
     pub mode: String,
-    /// Effective active session language: `"fa"` | `"en"`.
     pub effective: String,
-    /// Whether to flash the micro-pill below the orb (~1.2s fade).
     pub flash: bool,
 }
 
@@ -67,6 +66,13 @@ pub struct VoiceCommandEvent {
     pub action: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WakeDiagnostics {
+    pub enabled: bool,
+    pub standby_mic_active: bool,
+    pub last_heard_wake_sample: String,
+}
+
 enum EngineCmd {
     Preload {
         pack: ModelPack,
@@ -76,7 +82,6 @@ enum EngineCmd {
         config: AppConfig,
         stop_flag: Arc<AtomicBool>,
     },
-    /// Updates wake-word standby settings live (starts/stops low-CPU Silero VAD standby).
     SetWakeConfig {
         config: AppConfig,
     },
@@ -85,9 +90,11 @@ enum EngineCmd {
 
 pub struct AsrEngine {
     cmd_tx: Sender<EngineCmd>,
-    active_stop: Option<Arc<AtomicBool>>,
+    active_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pending_switch: Arc<Mutex<Option<AppConfig>>>,
     listening: Arc<AtomicBool>,
+    standby_mic_active: Arc<AtomicBool>,
+    last_heard_wake: Arc<Mutex<String>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -96,39 +103,104 @@ impl AsrEngine {
         app: AppHandle,
         initial_cfg: AppConfig,
         on_state_change: impl Fn(OrbPhase) + Send + Sync + 'static,
+        on_before_listen: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+        let active_stop = Arc::new(Mutex::new(None));
         let listening = Arc::new(AtomicBool::new(false));
+        let standby_mic_active = Arc::new(AtomicBool::new(false));
+        let last_heard_wake = Arc::new(Mutex::new(String::new()));
         let pending_switch = Arc::new(Mutex::new(None));
-        let listening_worker = listening.clone();
-        let switch_worker = pending_switch.clone();
+
+        let active_stop_w = active_stop.clone();
+        let listening_w = listening.clone();
+        let standby_w = standby_mic_active.clone();
+        let last_heard_w = last_heard_wake.clone();
+        let switch_w = pending_switch.clone();
         let state_cb = Arc::new(on_state_change);
+        let before_listen_cb = Arc::new(on_before_listen);
 
         let worker = std::thread::Builder::new()
             .name("titan-asr-engine".to_string())
             .spawn(move || {
-                engine_loop(
-                    app,
-                    initial_cfg,
-                    cmd_rx,
-                    listening_worker,
-                    switch_worker,
-                    state_cb,
-                );
+                // Supervisor loop: if an unexpected panic ever hits the ASR worker,
+                // log to titan.log, wait 1s, and cleanly restart without killing Titan.
+                let rx_arc = Arc::new(Mutex::new(cmd_rx));
+                let cfg_slot = Arc::new(Mutex::new(initial_cfg));
+                loop {
+                    let app_i = app.clone();
+                    let rx_i = rx_arc.clone();
+                    let cfg_i = cfg_slot.clone();
+                    let stop_i = active_stop_w.clone();
+                    let list_i = listening_w.clone();
+                    let stby_i = standby_w.clone();
+                    let heard_i = last_heard_w.clone();
+                    let sw_i = switch_w.clone();
+                    let scb_i = state_cb.clone();
+                    let blcb_i = before_listen_cb.clone();
+
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let start_cfg = cfg_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let rx_guard = rx_i.lock().unwrap_or_else(|e| e.into_inner());
+                        engine_loop(
+                            app_i,
+                            start_cfg,
+                            &rx_guard,
+                            stop_i,
+                            list_i,
+                            stby_i,
+                            heard_i,
+                            sw_i,
+                            scb_i,
+                            blcb_i,
+                        );
+                    }));
+                    match res {
+                        Ok(()) => break,
+                        Err(_) => {
+                            listening_w.store(false, Ordering::SeqCst);
+                            standby_w.store(false, Ordering::SeqCst);
+                            *active_stop_w.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            crate::logger::log_error(
+                                "ASR engine worker panicked; restarting supervisor in 1s",
+                            );
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                }
             })
-            .expect("failed to spawn ASR engine thread");
+            .ok();
 
         Self {
             cmd_tx,
-            active_stop: None,
+            active_stop,
             pending_switch,
             listening,
-            worker: Some(worker),
+            standby_mic_active,
+            last_heard_wake,
+            worker,
         }
     }
 
     pub fn is_listening(&self) -> bool {
         self.listening.load(Ordering::SeqCst)
+    }
+
+    pub fn is_standby_mic_active(&self) -> bool {
+        self.standby_mic_active.load(Ordering::SeqCst)
+    }
+
+    pub fn wake_diagnostics(&self, enabled: bool) -> WakeDiagnostics {
+        let last = self
+            .last_heard_wake
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        WakeDiagnostics {
+            enabled,
+            standby_mic_active: self.standby_mic_active.load(Ordering::SeqCst),
+            last_heard_wake_sample: last,
+        }
     }
 
     pub fn preload(&self, pack: ModelPack, load_lid: bool) {
@@ -144,7 +216,9 @@ impl AsrEngine {
             return false;
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
-        self.active_stop = Some(stop_flag.clone());
+        if let Ok(mut g) = self.active_stop.lock() {
+            *g = Some(stop_flag.clone());
+        }
         if let Ok(mut g) = self.pending_switch.lock() {
             *g = None;
         }
@@ -153,8 +227,6 @@ impl AsrEngine {
         true
     }
 
-    /// Seamlessly switches the active dictation language mid-session without stopping
-    /// microphone capture (flushes current utterance and opens a fresh session in RAM).
     pub fn switch_live(&self, config: AppConfig) {
         if self.is_listening() {
             if let Ok(mut g) = self.pending_switch.lock() {
@@ -164,8 +236,10 @@ impl AsrEngine {
     }
 
     pub fn stop(&mut self) {
-        if let Some(flag) = self.active_stop.take() {
-            flag.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.active_stop.lock() {
+            if let Some(flag) = g.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -254,11 +328,11 @@ fn load_standby_vad() -> Option<Vad> {
     let bytes = std::fs::read(vad_path()).ok()?;
     match Vad::from_onnx(&bytes) {
         Ok(v) => {
-            log::info!("Silero VAD standby engine loaded");
+            log::info!("[WakeWord] Silero VAD standby loaded (threshold={VAD_SPEECH_PROB})");
             Some(v)
         }
         Err(e) => {
-            log::warn!("Silero VAD standby load failed: {e}");
+            log::warn!("[WakeWord] Silero VAD standby load failed: {e}");
             None
         }
     }
@@ -333,7 +407,10 @@ fn ensure_loaded_pack<'a>(
         }
     }
 
-    Ok(&loaded_asr.as_ref().unwrap().1)
+    loaded_asr
+        .as_ref()
+        .map(|(_, m)| m)
+        .ok_or_else(|| "Speech model failed to stay loaded".to_string())
 }
 
 fn format_words(words: &[Word], strip_transient_ellipsis: bool) -> String {
@@ -353,51 +430,123 @@ fn format_words(words: &[Word], strip_transient_ellipsis: bool) -> String {
     out
 }
 
-/// Runs a fast greedy (`beam=1`) short-clip transcription with hotword biasing for `"تایتان"` / `"Titan"`.
-/// Returns `Some((effective_lang, remainder_text))` when the wake phrase matched cleanly.
-fn check_clip_for_wake_word(
-    models: &Models,
-    clip: &[f32],
-    mode: DictationLang,
-) -> Option<(String, String)> {
-    let try_langs: Vec<&str> = match mode {
-        DictationLang::En => vec!["en", "fa"],
-        DictationLang::Fa => vec!["fa", "en"],
-        DictationLang::Auto => vec!["fa", "en"],
-    };
+fn wake_phrases_for(lang: &str) -> &'static [&'static str] {
+    if lang == "fa" {
+        &["تایتان", "تیتان", "تایتن", "تایتون", "هی تایتان", "سلام تایتان"]
+    } else {
+        &["Titan", "titon", "tighten", "Hey Titan", "Hi Titan", "OK Titan"]
+    }
+}
 
-    for lang in try_langs {
+fn wake_langs_order(mode: DictationLang) -> &'static [&'static str] {
+    match mode {
+        DictationLang::En => &["en", "fa"],
+        DictationLang::Fa | DictationLang::Auto => &["fa", "en"],
+    }
+}
+
+/// Inspects `Event::Partial` & `Event::Commit` returned by a wake `Session`.
+/// Returns `(matched_opt, last_heard_text)`.
+fn inspect_wake_events(events: Vec<Event>) -> (Option<String>, String) {
+    let mut last_heard = String::new();
+    for evt in events {
+        let candidate = match evt {
+            Event::Commit(words) => format_words(&words, false),
+            Event::Partial { open, tail } => {
+                let mut combined = open;
+                combined.extend(tail);
+                format_words(&combined, true)
+            }
+            _ => continue,
+        };
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        last_heard = candidate.clone();
+        if let Some(m) = match_wake_word(&candidate) {
+            return (Some(m.remainder), last_heard);
+        }
+    }
+    (None, last_heard)
+}
+
+/// Flushes `[pre_roll + speech + 400ms zero silence padding]` with `beam=2` + hotword biasing
+/// so isolated single-word wake phrases (`"تایتان"` / `"Titan"`) always produce a transcript.
+fn check_padded_clip_for_wake(
+    models: &Models,
+    padded_clip: &[f32],
+    speech_dur_s: f32,
+    mode: DictationLang,
+    last_heard_slot: &Arc<Mutex<String>>,
+) -> Option<(String, String)> {
+    let mut heard_summary = String::new();
+    for &lang in wake_langs_order(mode) {
         if !model_supports_lang(models, lang) {
             continue;
         }
-        let mut tr = match Transcription::new(models, lang, 1) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if lang == "fa" {
-            tr.set_context_phrases(&["تایتان", "تیتان", "هی تایتان", "سلام تایتان"], 2.4);
-        } else {
-            tr.set_context_phrases(&["Titan", "Hey Titan", "Hi Titan", "OK Titan"], 2.4);
-        }
-        tr.push(clip);
-        tr.finish();
-        let mut joined = String::new();
-        for piece in tr {
-            let txt = format_words(&piece, false);
-            if !txt.is_empty() {
-                if !joined.is_empty() {
-                    joined.push(' ');
+        // 1) Beam-2 Transcription with hotword biasing over zero-padded clip.
+        if let Ok(mut tr) = Transcription::new(models, lang, 2) {
+            tr.set_context_phrases(wake_phrases_for(lang), 2.8);
+            tr.push(padded_clip);
+            tr.finish();
+            let mut joined = String::new();
+            for piece in tr {
+                let txt = format_words(&piece, false);
+                if !txt.is_empty() {
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(&txt);
                 }
-                joined.push_str(&txt);
+            }
+            if !joined.is_empty() {
+                heard_summary = joined.clone();
+                if let Ok(mut g) = last_heard_slot.lock() {
+                    *g = format!("[{lang}] {joined}");
+                }
+                if let Some(m) = match_wake_word(&joined) {
+                    log::info!(
+                        "[WakeWord] speech_detected ({speech_dur_s:.2}s) -> heard: \"{joined}\" [{lang}] -> TRIGGERED"
+                    );
+                    return Some((lang.to_string(), m.remainder));
+                }
             }
         }
-        if !joined.is_empty() {
-            log::debug!("Wake candidate [{lang}]: {joined:?}");
-            if let Some(m) = match_wake_word(&joined) {
-                log::info!("WAKE WORD TRIGGERED [{lang}]: {joined:?} -> remainder={:?}", m.remainder);
-                return Some((lang.to_string(), m.remainder));
+
+        // 2) Streaming Session fallback (explicitly flushed) for ultra-short single words.
+        let opt = Options {
+            clock: None,
+            decode_rtf: 0.0,
+            beam: 2,
+            low_cpu: false,
+            pause_ms: 350,
+        };
+        if let Ok(mut sess) = Session::new(models, lang, opt) {
+            sess.set_context_phrases(wake_phrases_for(lang), 2.8);
+            let mut evs = sess.push(padded_clip);
+            evs.extend(sess.finish());
+            let (matched, heard) = inspect_wake_events(evs);
+            if !heard.is_empty() {
+                heard_summary = heard.clone();
+                if let Ok(mut g) = last_heard_slot.lock() {
+                    *g = format!("[{lang}] {heard}");
+                }
+            }
+            if let Some(rem) = matched {
+                log::info!(
+                    "[WakeWord] speech_detected ({speech_dur_s:.2}s) -> heard: \"{heard}\" [{lang}/flush] -> TRIGGERED"
+                );
+                return Some((lang.to_string(), rem));
             }
         }
+    }
+
+    if !heard_summary.is_empty() {
+        log::info!(
+            "[WakeWord] speech_detected ({speech_dur_s:.2}s) -> heard: \"{heard_summary}\" -> ignored"
+        );
+    } else {
+        log::info!("[WakeWord] speech_detected ({speech_dur_s:.2}s) -> heard: \"\" -> ignored");
     }
     None
 }
@@ -412,17 +561,24 @@ struct StandbyMic {
     in_speech: bool,
     speech_buf: Vec<f32>,
     silence_chunks: usize,
+    chunks_since_partial: usize,
+    live_wake_buf_sent: usize,
 }
 
 impl StandbyMic {
     fn open(mic_name: Option<String>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(128);
+        let label = mic_name
+            .clone()
+            .unwrap_or_else(|| "System Default".to_string());
         let capture = CaptureHandle::start(
             mic_name.clone(),
             tx,
-            |_| {}, // zero 60Hz IPC while idle!
-            |err| log::warn!("Wake standby mic warning: {err}"),
+            false, // zero 60Hz IPC while idle!
+            |_| {},
+            |err| crate::logger::log_warn(&format!("[WakeWord] standby mic warning: {err}")),
         )?;
+        log::info!("[WakeWord] standby mic ACTIVE (device={label})");
         Ok(Self {
             capture,
             rx,
@@ -431,8 +587,10 @@ impl StandbyMic {
             vad_pending: Vec::with_capacity(VAD_CHUNK_SAMPLES * 2),
             ring: PcmRingBuffer::new(WAKE_RING_CAPACITY),
             in_speech: false,
-            speech_buf: Vec::with_capacity(WAKE_MAX_SPEECH_SAMPLES),
+            speech_buf: Vec::with_capacity(WAKE_MAX_SPEECH_SAMPLES + WAKE_PRE_ROLL_SAMPLES),
             silence_chunks: 0,
+            chunks_since_partial: 0,
+            live_wake_buf_sent: 0,
         })
     }
 
@@ -440,21 +598,29 @@ impl StandbyMic {
         self.in_speech = false;
         self.speech_buf.clear();
         self.silence_chunks = 0;
+        self.chunks_since_partial = 0;
+        self.live_wake_buf_sent = 0;
         self.vad_state = VadState::new();
     }
 
     fn stop(mut self) {
         self.capture.stop();
+        log::info!("[WakeWord] standby mic STOPPED");
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn engine_loop(
     app: AppHandle,
     initial_cfg: AppConfig,
-    cmd_rx: Receiver<EngineCmd>,
+    cmd_rx: &Receiver<EngineCmd>,
+    active_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     listening: Arc<AtomicBool>,
+    standby_mic_active: Arc<AtomicBool>,
+    last_heard_wake: Arc<Mutex<String>>,
     pending_switch: Arc<Mutex<Option<AppConfig>>>,
     state_cb: Arc<dyn Fn(OrbPhase) + Send + Sync + 'static>,
+    before_listen_cb: Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
     let mut loaded_asr: Option<(ModelPack, Models)> = None;
     let mut loaded_lid: Option<LidModel> = None;
@@ -464,12 +630,17 @@ fn engine_loop(
     let mut cooldown_until: Option<Instant> = None;
     let mut standby_announced = false;
 
-    let emit_standby = |app: &AppHandle, announced: &mut bool, active: bool| {
+    let set_standby_state = |app: &AppHandle, announced: &mut bool, active: bool| {
+        standby_mic_active.store(active, Ordering::SeqCst);
         if *announced != active {
             *announced = active;
             let _ = app.emit("wake-standby-changed", active);
         }
     };
+
+    // Keep live partial wake session for instant ~200-400ms detection during active speech.
+    let mut partial_sess: Option<Session<'_>> = None;
+    let _ = &mut partial_sess;
 
     loop {
         let want_standby = wake_cfg.wake_word_enabled
@@ -478,9 +649,7 @@ fn engine_loop(
 
         let in_cooldown = cooldown_until.is_some_and(|t| Instant::now() < t);
 
-        // Manage low-CPU Silero VAD standby microphone lifecycle.
-        if want_standby && !in_cooldown {
-            emit_standby(&app, &mut standby_announced, true);
+        if want_standby {
             if standby_vad.is_none() {
                 standby_vad = load_standby_vad();
             }
@@ -493,33 +662,35 @@ fn engine_loop(
                 }
                 match StandbyMic::open(wake_cfg.microphone.clone()) {
                     Ok(sm) => {
-                        log::info!("Wake word VAD standby active (low-CPU)");
                         standby_mic = Some(sm);
                     }
                     Err(e) => {
-                        log::warn!("Could not open wake standby mic: {e}");
+                        log::warn!("[WakeWord] could not open standby mic: {e}");
+                        set_standby_state(&app, &mut standby_announced, false);
                         cooldown_until = Some(Instant::now() + Duration::from_secs(3));
                     }
                 }
             }
-        } else {
-            if !want_standby {
-                emit_standby(&app, &mut standby_announced, false);
-                if let Some(old) = standby_mic.take() {
-                    old.stop();
-                }
-            } else if in_cooldown {
-                // Keep standby aura ON during cooldown, but drain/reset audio so residual echo never triggers.
+            // Report TRUE runtime standby mic status!
+            set_standby_state(&app, &mut standby_announced, standby_mic.is_some());
+
+            if in_cooldown {
+                // Keep mic actively open & drained during the 1.2s cooldown so echo never triggers.
                 if let Some(sm) = standby_mic.as_mut() {
                     while sm.rx.try_recv().is_ok() {}
                     sm.ring.clear();
                     sm.reset_speech();
                 }
             }
+        } else {
+            if let Some(old) = standby_mic.take() {
+                old.stop();
+            }
+            set_standby_state(&app, &mut standby_announced, false);
         }
 
-        // Poll command channel quickly when in VAD standby, block indefinitely (0% CPU) when OFF!
-        let next_cmd = if want_standby && !in_cooldown && standby_mic.is_some() {
+        // Poll commands fast in standby, block indefinitely (0% CPU) when wake word is OFF.
+        let next_cmd = if want_standby && standby_mic.is_some() && !in_cooldown {
             match cmd_rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -527,7 +698,7 @@ fn engine_loop(
             }
         } else {
             let wait_dur = if in_cooldown {
-                Duration::from_millis(80)
+                Duration::from_millis(60)
             } else {
                 Duration::from_secs(60)
             };
@@ -567,14 +738,28 @@ fn engine_loop(
                     }
                 }
                 EngineCmd::SetWakeConfig { config } => {
+                    let prev_en = wake_cfg.wake_word_enabled;
+                    let prev_mic = wake_cfg.microphone.clone();
                     wake_cfg = config;
+                    if prev_en != wake_cfg.wake_word_enabled {
+                        log::info!(
+                            "[WakeWord] config toggled -> enabled={} (mic={:?})",
+                            wake_cfg.wake_word_enabled,
+                            wake_cfg.microphone
+                        );
+                    } else if prev_mic != wake_cfg.microphone && wake_cfg.wake_word_enabled {
+                        log::info!(
+                            "[WakeWord] rebinding standby mic -> {:?}",
+                            wake_cfg.microphone
+                        );
+                    }
                     continue;
                 }
                 EngineCmd::Start { config, stop_flag } => {
-                    // Stop standby mic before opening active dictation stream.
                     if let Some(old) = standby_mic.take() {
                         old.stop();
                     }
+                    set_standby_state(&app, &mut standby_announced, false);
                     if stop_flag.load(Ordering::SeqCst) {
                         listening.store(false, Ordering::SeqCst);
                         continue;
@@ -584,6 +769,7 @@ fn engine_loop(
                         &app,
                         config,
                         stop_flag,
+                        &active_stop,
                         &listening,
                         &pending_switch,
                         &state_cb,
@@ -609,6 +795,8 @@ fn engine_loop(
                         sm.vad_pending.extend_from_slice(&samples);
 
                         let mut finished_clip: Option<Vec<f32>> = None;
+                        let mut check_partial_now = false;
+
                         while sm.vad_pending.len() >= VAD_CHUNK_SAMPLES {
                             let chunk: Vec<f32> =
                                 sm.vad_pending.drain(..VAD_CHUNK_SAMPLES).collect();
@@ -617,10 +805,19 @@ fn engine_loop(
                                 if !sm.in_speech {
                                     sm.in_speech = true;
                                     sm.silence_chunks = 0;
+                                    sm.chunks_since_partial = 0;
+                                    sm.live_wake_buf_sent = 0;
                                     sm.speech_buf = sm.ring.tail(WAKE_PRE_ROLL_SAMPLES);
                                 }
                                 sm.speech_buf.extend_from_slice(&chunk);
                                 sm.silence_chunks = 0;
+                                sm.chunks_since_partial += 1;
+                                if sm.chunks_since_partial >= WAKE_PARTIAL_CHECK_INTERVAL
+                                    && sm.speech_buf.len() >= WAKE_PRE_ROLL_SAMPLES + WAKE_MIN_SPEECH_SAMPLES
+                                {
+                                    sm.chunks_since_partial = 0;
+                                    check_partial_now = true;
+                                }
                             } else if sm.in_speech {
                                 sm.speech_buf.extend_from_slice(&chunk);
                                 sm.silence_chunks += 1;
@@ -628,33 +825,100 @@ fn engine_loop(
                                     finished_clip = Some(std::mem::take(&mut sm.speech_buf));
                                     sm.in_speech = false;
                                     sm.silence_chunks = 0;
+                                    sm.chunks_since_partial = 0;
+                                    sm.live_wake_buf_sent = 0;
                                     break;
                                 }
                             }
-                            if sm.in_speech && sm.speech_buf.len() >= WAKE_MAX_SPEECH_SAMPLES {
+                            if sm.in_speech
+                                && sm.speech_buf.len()
+                                    >= (WAKE_MAX_SPEECH_SAMPLES + WAKE_PRE_ROLL_SAMPLES)
+                                        .min(WAKE_HARD_CAP_SAMPLES)
+                            {
                                 finished_clip = Some(std::mem::take(&mut sm.speech_buf));
                                 sm.in_speech = false;
                                 sm.silence_chunks = 0;
+                                sm.chunks_since_partial = 0;
+                                sm.live_wake_buf_sent = 0;
                                 break;
+                            }
+                            // Hard safety cap so continuous background noise can never grow RAM.
+                            if sm.speech_buf.len() > WAKE_HARD_CAP_SAMPLES {
+                                sm.speech_buf.truncate(WAKE_HARD_CAP_SAMPLES);
                             }
                         }
 
-                        if let Some(clip) = finished_clip {
-                            if clip.len() >= WAKE_MIN_SPEECH_SAMPLES {
-                                if let Ok(models) = ensure_loaded_pack(
-                                    &mut loaded_asr,
-                                    &mut loaded_lid,
-                                    &wake_cfg,
-                                    &app,
-                                    &state_cb,
-                                    false,
-                                ) {
-                                    if let Some((lang, rem)) =
-                                        check_clip_for_wake_word(models, &clip, wake_cfg.language)
-                                    {
-                                        // Hand off seamlessly to active dictation WITHOUT stopping mic!
-                                        let old = standby_mic.take().unwrap();
-                                        wake_hit = Some((lang, rem, old.capture, old.rx));
+                        // Instant mid-speech partial check (with trailing 400ms zero pad) for <0.5s activation!
+                        if finished_clip.is_none() && check_partial_now {
+                            if let Ok(models) = ensure_loaded_pack(
+                                &mut loaded_asr,
+                                &mut loaded_lid,
+                                &wake_cfg,
+                                &app,
+                                &state_cb,
+                                false,
+                            ) {
+                                let primary = wake_langs_order(wake_cfg.language)[0];
+                                if model_supports_lang(models, primary) {
+                                    let opt = Options {
+                                        clock: None,
+                                        decode_rtf: 0.0,
+                                        beam: 1,
+                                        low_cpu: false,
+                                        pause_ms: 350,
+                                    };
+                                    if let Ok(mut s) = Session::new(models, primary, opt) {
+                                        s.set_context_phrases(wake_phrases_for(primary), 2.8);
+                                        let mut padded = sm.speech_buf.clone();
+                                        padded.resize(padded.len() + WAKE_ZERO_PAD_SAMPLES, 0.0);
+                                        let mut evs = s.push(&padded);
+                                        evs.extend(s.finish());
+                                        let (matched, heard) = inspect_wake_events(evs);
+                                        if let Some(rem) = matched {
+                                            let dur_s = sm.speech_buf.len() as f32 / 16_000.0;
+                                            if let Ok(mut g) = last_heard_wake.lock() {
+                                                *g = format!("[{primary}] {heard}");
+                                            }
+                                            log::info!(
+                                                "[WakeWord] speech_detected ({dur_s:.2}s, partial) -> heard: \"{heard}\" [{primary}] -> TRIGGERED"
+                                            );
+                                            sm.reset_speech();
+                                            if let Some(old) = standby_mic.take() {
+                                                wake_hit = Some((primary.to_string(), rem, old.capture, old.rx));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // End-of-speech full padded check (`pre_roll + speech + 400ms zero silence`)!
+                        if wake_hit.is_none() {
+                            if let Some(mut clip) = finished_clip {
+                                let speech_len = clip.len().saturating_sub(WAKE_PRE_ROLL_SAMPLES);
+                                if speech_len >= WAKE_MIN_SPEECH_SAMPLES {
+                                    let speech_dur_s = clip.len() as f32 / 16_000.0;
+                                    // Append 400ms trailing zero-silence so ASR ALWAYS flushes isolated single words.
+                                    clip.resize(clip.len() + WAKE_ZERO_PAD_SAMPLES, 0.0);
+                                    if let Ok(models) = ensure_loaded_pack(
+                                        &mut loaded_asr,
+                                        &mut loaded_lid,
+                                        &wake_cfg,
+                                        &app,
+                                        &state_cb,
+                                        false,
+                                    ) {
+                                        if let Some((lang, rem)) = check_padded_clip_for_wake(
+                                            models,
+                                            &clip,
+                                            speech_dur_s,
+                                            wake_cfg.language,
+                                            &last_heard_wake,
+                                        ) {
+                                            if let Some(old) = standby_mic.take() {
+                                                wake_hit = Some((lang, rem, old.capture, old.rx));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -665,19 +929,27 @@ fn engine_loop(
                         if let Some(old) = standby_mic.take() {
                             old.stop();
                         }
+                        set_standby_state(&app, &mut standby_announced, false);
                         cooldown_until = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
             }
 
             if let Some((_lang, remainder, cap, rx)) = wake_hit {
+                // Release standby flag and route straight into the exact same start-listening pipeline!
+                set_standby_state(&app, &mut standby_announced, false);
+                before_listen_cb();
                 let stop_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut g) = active_stop.lock() {
+                    *g = Some(stop_flag.clone());
+                }
                 listening.store(true, Ordering::SeqCst);
                 let _ = app.emit("wake-word-triggered", true);
                 run_dictation_session(
                     &app,
                     wake_cfg.clone(),
                     stop_flag,
+                    &active_stop,
                     &listening,
                     &pending_switch,
                     &state_cb,
@@ -694,7 +966,7 @@ fn engine_loop(
     if let Some(old) = standby_mic.take() {
         old.stop();
     }
-    emit_standby(&app, &mut standby_announced, false);
+    set_standby_state(&app, &mut standby_announced, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,6 +974,7 @@ fn run_dictation_session(
     app: &AppHandle,
     config: AppConfig,
     stop_flag: Arc<AtomicBool>,
+    active_stop: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
     listening: &Arc<AtomicBool>,
     pending_switch: &Arc<Mutex<Option<AppConfig>>>,
     state_cb: &Arc<dyn Fn(OrbPhase) + Send + Sync + 'static>,
@@ -719,17 +992,21 @@ fn run_dictation_session(
         match CaptureHandle::start(
             config.microphone.clone(),
             audio_tx,
+            true,
             move |lvl: AudioLevel| {
                 let _ = app_lvl.emit("audio-level", lvl);
             },
             move |err_msg: String| {
-                log::error!("Mic error: {err_msg}");
+                crate::logger::log_error(&format!("Mic error: {err_msg}"));
                 emit_pill(&app_err, true, err_msg, "error");
             },
         ) {
             Ok(c) => (c, audio_rx, String::new()),
             Err(e) => {
                 log::error!("Failed to start microphone capture: {e}");
+                if let Ok(mut g) = active_stop.lock() {
+                    *g = None;
+                }
                 listening.store(false, Ordering::SeqCst);
                 emit_state(app, state_cb, OrbPhase::Error, config.language.id(), Some(e.clone()));
                 emit_pill(app, true, e, "error");
@@ -749,7 +1026,6 @@ fn run_dictation_session(
     );
     injector.reset_session();
 
-    // If user said extra words immediately after "تایتان" in the same breath, inject ONLY those!
     let mut initial_injected = false;
     let auto_stop_limit = if triggered_by_wake && active_cfg.wake_word_auto_stop_secs > 0 {
         Some(Duration::from_secs(active_cfg.wake_word_auto_stop_secs as u64))
@@ -831,7 +1107,6 @@ fn run_dictation_session(
 
         let english_mode = effective_code.eq_ignore_ascii_case("en");
 
-        // Flush any remainder words spoken immediately after "تایتان" (wake word already stripped!).
         if !initial_injected && !initial_remainder.is_empty() {
             initial_injected = true;
             let processed = if english_mode {
@@ -914,14 +1189,13 @@ fn run_dictation_session(
 
             if let Some(limit) = auto_stop_limit {
                 if last_speech_at.elapsed() >= limit {
-                    log::info!("Wake auto-stop after {}s silence", limit.as_secs());
+                    log::info!("[WakeWord] auto-stop after {}s silence", limit.as_secs());
                     break;
                 }
             }
 
             match audio_rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(samples) => {
-                    // During wake handoff, emit lightweight RMS levels to drive the orb wave smoothly.
                     if triggered_by_wake && last_level_emit.elapsed() >= Duration::from_millis(20) {
                         last_level_emit = Instant::now();
                         let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
@@ -989,6 +1263,9 @@ fn run_dictation_session(
     emit_pill(app, false, "", "info");
     std::thread::sleep(Duration::from_millis(200));
     emit_state(app, state_cb, OrbPhase::Idle, active_cfg.language.id(), None);
+    if let Ok(mut g) = active_stop.lock() {
+        *g = None;
+    }
     listening.store(false, Ordering::SeqCst);
 }
 
@@ -1046,7 +1323,6 @@ fn detect_language_with_buffer(
     }
 }
 
-/// Returns `true` if a voice stop command requested ending dictation.
 fn handle_events(
     app: &AppHandle,
     config: &AppConfig,

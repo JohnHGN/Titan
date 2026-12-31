@@ -128,7 +128,7 @@ impl Default for AppConfig {
             voice_stop_command_enabled: false,
             sound_cues_enabled: true,
             sound_cues_volume: 0.45,
-            wake_word_enabled: false,
+            wake_word_enabled: true,
             wake_word_auto_stop_secs: 6,
             microphone: None,
             hotkey: "Alt+Space".to_string(),

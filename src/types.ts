@@ -53,6 +53,7 @@ export interface ModelStatus {
 export interface StatusPayload {
   version: string;
   listening: boolean;
+  standby_mic_active: boolean;
   downloading: boolean;
   portable: boolean;
   config: AppConfig;

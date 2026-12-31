@@ -89,7 +89,7 @@ const TEXT = {
 };
 
 const DEFAULT_INFO: AboutInfo = {
-  version: "1.0.0",
+  version: "1.0.1",
   os_version: "Windows",
   active_model: "en-fa",
   active_language: "FA",
@@ -98,7 +98,7 @@ const DEFAULT_INFO: AboutInfo = {
   hotkey: "Alt+Space",
   lang_hotkey: "Alt+Shift+L",
   ui_language: "fa",
-  diagnostics_text: "Titan v1.0.0",
+  diagnostics_text: "Titan v1.0.1",
 };
 
 let info: AboutInfo = { ...DEFAULT_INFO };

@@ -2,6 +2,7 @@ mod asr;
 mod audio;
 mod config;
 mod injector;
+mod logger;
 mod model_manager;
 mod text_processor;
 mod voice_commands;
@@ -32,6 +33,10 @@ const IDLE_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-idle.png");
 const ACTIVE_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-active.png");
 const UPDATE_API_URL: &str = "https://api.github.com/repos/JohnHGN/Titan/releases/latest";
 
+/// Only set to `true` when the user explicitly clicks Quit (Tray/Settings) so accidental
+/// `Alt+F4`, window close, or WebView glitches can never silently exit Titan.
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+
 struct TrayLangItems {
     fa: CheckMenuItem<tauri::Wry>,
     en: CheckMenuItem<tauri::Wry>,
@@ -53,6 +58,7 @@ struct AppState {
 struct StatusPayload {
     version: String,
     listening: bool,
+    standby_mic_active: bool,
     downloading: bool,
     portable: bool,
     config: AppConfig,
@@ -479,9 +485,16 @@ fn register_single_hotkey(
 #[tauri::command]
 fn get_status(app: AppHandle, state: State<'_, AppState>) -> StatusPayload {
     let config = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let standby_mic_active = state
+        .engine
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.is_standby_mic_active()))
+        .unwrap_or(false);
     StatusPayload {
         version: app.package_info().version.to_string(),
         listening: is_engine_listening(&app),
+        standby_mic_active,
         downloading: state.downloading.load(Ordering::SeqCst),
         portable: is_portable_mode(),
         config,
@@ -761,9 +774,38 @@ fn build_about_info(app: &AppHandle) -> AboutInfoPayload {
     let os_version = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
 
     let mode_label = if portable { "Portable" } else { "Installed" };
+    let wake_diag = app
+        .state::<AppState>()
+        .engine
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.wake_diagnostics(cfg.wake_word_enabled)))
+        .unwrap_or(asr::WakeDiagnostics {
+            enabled: cfg.wake_word_enabled,
+            standby_mic_active: false,
+            last_heard_wake_sample: String::new(),
+        });
+    let last_wake_str = if wake_diag.last_heard_wake_sample.is_empty() {
+        "(none)".to_string()
+    } else {
+        wake_diag.last_heard_wake_sample.clone()
+    };
+    let log_path = logger::log_file_path().to_string_lossy().to_string();
+    let health = if logger::has_recent_errors() {
+        "Warnings/Errors found in log"
+    } else {
+        "Healthy (0 recent errors)"
+    };
+    let tail = logger::tail_lines(10);
+    let tail_block = if tail.is_empty() {
+        String::new()
+    } else {
+        format!("\n--- Recent Log ---\n{}", tail.join("\n"))
+    };
     // Never mention internal engine crate name in user-facing UI or diagnostics.
     let diagnostics_text = format!(
-        "Titan v{version} ({mode_label})\nOS: {os_version}\nModel: {active_model}\nDictation Language: {active_language}\nMicrophone: {microphone}"
+        "Titan v{version} ({mode_label})\nOS: {os_version}\nModel: {active_model}\nDictation Language: {active_language}\nMicrophone: {microphone}\nWake Word: enabled={}, standby_mic_active={}, last_heard=\"{last_wake_str}\"\nHealth: {health}\nLog File: {log_path}{tail_block}",
+        wake_diag.enabled, wake_diag.standby_mic_active
     );
 
     AboutInfoPayload {
@@ -954,7 +996,14 @@ fn open_external_link(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn log_frontend_error(source: String, message: String) {
+    logger::log_error(&format!("[Frontend/{source}] {message}"));
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle) {
+    ALLOW_EXIT.store(true, Ordering::SeqCst);
+    logger::log_info("User requested Quit from UI");
     app.exit(0);
 }
 
@@ -1032,7 +1081,11 @@ fn setup_tray(app: &AppHandle, initial_lang: DictationLang) -> tauri::Result<()>
             "settings" => open_settings(app.clone()),
             "about" => open_about(app.clone()),
             "reset_pos" => reset_orb_position(app.clone()),
-            "quit" => app.exit(0),
+            "quit" => {
+                ALLOW_EXIT.store(true, Ordering::SeqCst);
+                logger::log_info("User requested Quit from System Tray");
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -1053,12 +1106,14 @@ fn setup_tray(app: &AppHandle, initial_lang: DictationLang) -> tauri::Result<()>
 pub fn run() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
+    logger::install_panic_hook();
 
-    log::info!(
-        "Starting Titan v{} (portable={})",
+    logger::log_info(&format!(
+        "Starting Titan v{} (portable={}, log={})",
         env!("CARGO_PKG_VERSION"),
-        is_portable_mode()
-    );
+        is_portable_mode(),
+        logger::log_file_path().display()
+    ));
 
     let cfg = AppConfig::load();
     let initial_lang = cfg.language;
@@ -1107,9 +1162,17 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let tray_handle = handle.clone();
-            let engine = AsrEngine::spawn(handle.clone(), cfg_setup.clone(), move |phase| {
-                update_tray_visual(&tray_handle, &phase);
-            });
+            let pill_handle = handle.clone();
+            let engine = AsrEngine::spawn(
+                handle.clone(),
+                cfg_setup.clone(),
+                move |phase| {
+                    update_tray_visual(&tray_handle, &phase);
+                },
+                move || {
+                    position_pill_near_orb(&pill_handle);
+                },
+            );
             if let Ok(mut guard) = handle.state::<AppState>().engine.lock() {
                 *guard = Some(engine);
             }
@@ -1172,26 +1235,58 @@ pub fn run() {
             update_orb_drag,
             end_orb_drag,
             reset_orb_position,
+            log_frontend_error,
             quit_app,
         ])
         .on_window_event(|window, event| {
-            if window.label() == "about" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "settings" | "about" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    "orb" | "pill" => {
+                        if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            logger::log_info(&format!(
+                                "Prevented accidental close on '{}' window (use Quit to exit)",
+                                window.label()
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
-        .build(tauri::generate_context!())
-        .expect("error while building Titan");
+        .build(tauri::generate_context!());
 
-    app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Ok(mut guard) = app_handle.state::<AppState>().engine.lock() {
-                if let Some(mut eng) = guard.take() {
-                    eng.shutdown();
-                }
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            logger::log_error(&format!("Fatal error building Titan: {e}"));
+            return;
+        }
+    };
+
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                logger::log_info("Prevented unexpected ExitRequested (staying alive in tray)");
             }
         }
+        RunEvent::Exit => {
+            logger::log_info("Titan shutting down cleanly");
+            if let Some(mut eng) = app_handle
+                .state::<AppState>()
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                eng.shutdown();
+            }
+        }
+        _ => {}
     });
 }

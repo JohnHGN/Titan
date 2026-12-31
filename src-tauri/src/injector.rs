@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::thread;
 use std::time::Duration;
 
-const MAX_WORD_HISTORY: usize = 64;
+const MAX_WORD_HISTORY: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextDiff<'a> {
@@ -481,17 +481,43 @@ static CLIPBOARD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 #[cfg(windows)]
 static SAVED_CLIPBOARD: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
 
+#[cfg(windows)]
+struct ClipboardGuard;
+
+#[cfg(windows)]
+impl ClipboardGuard {
+    fn open_with_retry(attempts: usize, delay_ms: u64) -> Option<Self> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::DataExchange::OpenClipboard;
+        for _ in 0..attempts {
+            if unsafe { OpenClipboard(HWND::default()).is_ok() } {
+                return Some(Self);
+            }
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::DataExchange::CloseClipboard;
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
 /// Atomic, non-blocking clipboard-preserving `CF_UNICODETEXT` paste via `Ctrl+V`.
-/// Guarantees exact Persian, ZWNJ (`U+200C`), punctuation (`،` `؟`), and English text in
-/// Windows 11 Notepad (WinUI RichEdit), Word, Chrome, and Telegram without garbled `"؟؟؟"`.
-/// Uses a generational token so rapid consecutive partial pastes never clobber each other
-/// before restoring the user's true original clipboard ~80ms after the last paste.
+/// Uses strict RAII `ClipboardGuard`, 5×10ms retries, proper `GlobalFree` on error,
+/// and generational tokens so rapid partial pastes restore the true original clipboard.
 #[cfg(windows)]
 fn win_paste_unicode_preserving_clipboard(text: &str) -> bool {
     use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        EmptyClipboard, GetClipboardData, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -500,108 +526,119 @@ fn win_paste_unicode_preserving_clipboard(text: &str) -> bool {
 
     const CF_UNICODETEXT_ID: u32 = 13;
 
-    let open_with_retry = || -> bool {
-        for _ in 0..6 {
-            if unsafe { OpenClipboard(HWND::default()).is_ok() } {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(6));
-        }
-        false
-    };
-
     let write_utf16 = |data: &[u16]| -> bool {
         unsafe {
-            let bytes = data.len() * 2;
+            let bytes = data.len().saturating_mul(2);
+            if bytes == 0 {
+                return false;
+            }
             let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
                 return false;
             };
             let ptr = GlobalLock(hg) as *mut u16;
             if ptr.is_null() {
+                let _ = GlobalFree(hg);
                 return false;
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             let _ = GlobalUnlock(hg);
             let _ = EmptyClipboard();
-            SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hg.0)).is_ok()
+            if SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hg.0)).is_err() {
+                let _ = GlobalFree(hg);
+                return false;
+            }
+            true
         }
     };
 
-    if !open_with_retry() {
-        return false;
-    }
-
-    // Snapshot the user's TRUE original clipboard only if no paste burst is currently in flight.
-    let need_backup = SAVED_CLIPBOARD.lock().map(|g| g.is_none()).unwrap_or(false);
-    if need_backup {
-        let saved: Option<Vec<u16>> = unsafe {
-            (|| {
-                let h = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
-                let hg = windows::Win32::Foundation::HGLOBAL(h.0);
-                let sz = GlobalSize(hg);
-                if sz < 2 {
-                    return None;
-                }
-                let ptr = GlobalLock(hg) as *const u16;
-                if ptr.is_null() {
-                    return None;
-                }
-                let slice = std::slice::from_raw_parts(ptr, sz / 2);
-                let copy = slice.to_vec();
-                let _ = GlobalUnlock(hg);
-                Some(copy)
-            })()
+    let ok = {
+        let Some(_clip) = ClipboardGuard::open_with_retry(5, 10) else {
+            crate::logger::log_warn(
+                "OpenClipboard busy after 5 retries; falling back to SendInput Unicode",
+            );
+            return false;
         };
-        if let Some(prev) = saved {
-            if let Ok(mut g) = SAVED_CLIPBOARD.lock() {
-                *g = Some(prev);
+
+        // Snapshot true original clipboard only if no paste burst is currently in flight.
+        let need_backup = SAVED_CLIPBOARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        if need_backup {
+            let saved: Option<Vec<u16>> = unsafe {
+                (|| {
+                    let h = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
+                    if h.0.is_null() {
+                        return None;
+                    }
+                    let hg = HGLOBAL(h.0);
+                    let sz = GlobalSize(hg);
+                    if sz < 2 {
+                        return None;
+                    }
+                    let ptr = GlobalLock(hg) as *const u16;
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, sz / 2);
+                    let copy = slice.to_vec();
+                    let _ = GlobalUnlock(hg);
+                    Some(copy)
+                })()
+            };
+            if let Some(prev) = saved {
+                *SAVED_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(prev);
             }
         }
-    }
 
-    let mut payload: Vec<u16> = text.encode_utf16().collect();
-    payload.push(0);
-    let ok = write_utf16(&payload);
-    unsafe {
-        let _ = CloseClipboard();
-    }
+        let mut payload: Vec<u16> = text.encode_utf16().collect();
+        payload.push(0);
+        write_utf16(&payload)
+        // `_clip` drops here and ALWAYS calls `CloseClipboard()`!
+    };
+
     if !ok {
         return false;
     }
 
-    // Trigger Ctrl+V using physical hardware scan codes (strictly no KEYEVENTF_UNICODE).
     let my_gen = CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     send_key_combo(VK_CONTROL.0, VK_V.0);
 
-    // Restore asynchronously after ~80ms if no newer paste arrived.
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
         if CLIPBOARD_GEN.load(Ordering::SeqCst) != my_gen {
             return;
         }
-        let prev_opt = SAVED_CLIPBOARD.lock().ok().and_then(|mut g| g.take());
+        let prev_opt = SAVED_CLIPBOARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(prev) = prev_opt {
-            for _ in 0..5 {
-                if unsafe { OpenClipboard(HWND::default()).is_ok() } {
-                    let bytes = prev.len() * 2;
-                    if let Ok(hg) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) } {
-                        let ptr = unsafe { GlobalLock(hg) as *mut u16 };
-                        if !ptr.is_null() {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(prev.as_ptr(), ptr, prev.len());
-                                let _ = GlobalUnlock(hg);
-                                let _ = EmptyClipboard();
-                                let _ = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hg.0));
+            let _ = std::panic::catch_unwind(|| {
+                if let Some(_clip) = ClipboardGuard::open_with_retry(5, 10) {
+                    let bytes = prev.len().saturating_mul(2);
+                    if bytes > 0 {
+                        if let Ok(hg) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) } {
+                            let ptr = unsafe { GlobalLock(hg) as *mut u16 };
+                            if ptr.is_null() {
+                                unsafe {
+                                    let _ = GlobalFree(hg);
+                                }
+                            } else {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(prev.as_ptr(), ptr, prev.len());
+                                    let _ = GlobalUnlock(hg);
+                                    let _ = EmptyClipboard();
+                                    if SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hg.0)).is_err() {
+                                        let _ = GlobalFree(hg);
+                                    }
+                                }
                             }
                         }
                     }
-                    unsafe {
-                        let _ = CloseClipboard();
-                    }
-                    break;
+                    // `_clip` ALWAYS closes clipboard on drop
                 }
-                thread::sleep(Duration::from_millis(8));
-            }
+            });
         }
     });
 

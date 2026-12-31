@@ -11,6 +11,15 @@ pub const TARGET_SAMPLE_RATE: u32 = tinyasr::SAMPLE_RATE; // 16_000 Hz
 /// TinyASR operates in 40 ms frames (`640` samples at 16 kHz).
 pub const CHUNK_SAMPLES: usize = 640;
 
+#[inline]
+pub fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct AudioLevel {
     pub rms: f32,
@@ -56,14 +65,15 @@ fn find_input_device(preferred_name: Option<&str>) -> Result<Device, String> {
                 }
             }
         }
-        log::warn!("Preferred microphone '{target}' not found; falling back to default device");
+        crate::logger::log_warn(&format!(
+            "Preferred microphone '{target}' not found; falling back to default device"
+        ));
     }
     host.default_input_device()
         .ok_or_else(|| "No microphone input device detected".to_string())
 }
 
-/// 2nd-order Butterworth high-pass biquad filter (80 Hz @ 16 kHz) to remove PC fan hum,
-/// AC rumble, and desk vibrations before Silero VAD and TinyASR.
+/// 2nd-order Butterworth high-pass biquad filter (80 Hz @ 16 kHz).
 struct HighPassBiquad {
     b0: f32,
     b1: f32,
@@ -76,7 +86,7 @@ struct HighPassBiquad {
 
 impl HighPassBiquad {
     fn new(cutoff_hz: f32, sample_rate: f32) -> Self {
-        let w0 = TAU * cutoff_hz / sample_rate;
+        let w0 = TAU * cutoff_hz / sample_rate.max(1.0);
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
         let alpha = sin_w0 / (2.0 * FRAC_1_SQRT_2);
@@ -94,15 +104,23 @@ impl HighPassBiquad {
 
     #[inline]
     fn process_sample(&mut self, x: f32) -> f32 {
+        let x = sanitize_sample(x);
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
+        let z1 = self.b1 * x - self.a1 * y + self.z2;
+        let z2 = self.b2 * x - self.a2 * y;
+        if y.is_finite() && z1.is_finite() && z2.is_finite() {
+            self.z1 = z1;
+            self.z2 = z2;
+            y
+        } else {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            0.0
+        }
     }
 }
 
 /// Gentle RMS-tracking Auto-Gain Control (AGC) with noise gate and soft-clipping limiter.
-/// Brings soft or distant voices up gently without amplifying silence or clipping loud peaks.
 struct GentleAgc {
     target_rms: f32,
     noise_floor: f32,
@@ -115,9 +133,9 @@ struct GentleAgc {
 impl GentleAgc {
     fn new() -> Self {
         Self {
-            target_rms: 0.125,  // ~ -18 dBFS
-            noise_floor: 0.0045, // ignore quiet room tone so fan hiss isn't boosted
-            max_gain: 4.5,      // up to +13 dB gentle boost
+            target_rms: 0.125,
+            noise_floor: 0.0045,
+            max_gain: 4.5,
             min_gain: 0.55,
             gain: 1.0,
             env_sq: 0.0,
@@ -126,36 +144,39 @@ impl GentleAgc {
 
     fn process_inplace(&mut self, samples: &mut [f32]) {
         for s in samples.iter_mut() {
-            let x = *s;
+            let x = sanitize_sample(*s);
             let inst_sq = x * x;
-            // Fast envelope attack, slow smooth release (~250ms)
             let env_k = if inst_sq > self.env_sq { 0.015 } else { 0.0005 };
-            self.env_sq += env_k * (inst_sq - self.env_sq);
+            let next_env = self.env_sq + env_k * (inst_sq - self.env_sq);
+            self.env_sq = if next_env.is_finite() { next_env.max(0.0) } else { 0.0 };
             let rms = self.env_sq.sqrt();
 
             let desired_gain = if rms > self.noise_floor {
                 (self.target_rms / rms).clamp(self.min_gain, self.max_gain)
             } else {
-                // Ease slowly toward unity during silence
                 1.0
             };
 
             let gk = if desired_gain < self.gain { 0.008 } else { 0.0012 };
-            self.gain += gk * (desired_gain - self.gain);
+            let next_gain = self.gain + gk * (desired_gain - self.gain);
+            self.gain = if next_gain.is_finite() {
+                next_gain.clamp(self.min_gain, self.max_gain)
+            } else {
+                1.0
+            };
 
             let boosted = x * self.gain;
-            // Smooth soft-clipping limiter (linear below ~0.7, gracefully saturates toward ±0.98)
-            *s = if boosted.abs() > 0.72 {
+            let limited = if boosted.abs() > 0.72 {
                 (boosted * 0.95).tanh()
             } else {
                 boosted
             };
+            *s = sanitize_sample(limited);
         }
     }
 }
 
-/// Lightweight streaming resampler converting arbitrary `src_rate` mono f32 audio into 16 kHz
-/// mono f32 with an anti-alias low-pass prefilter when downsampling.
+/// Lightweight streaming resampler converting arbitrary `src_rate` mono f32 audio into 16 kHz.
 struct StreamingResampler {
     step: f64,
     pos: f64,
@@ -168,10 +189,10 @@ struct StreamingResampler {
 
 impl StreamingResampler {
     fn new(src_rate: u32, dst_rate: u32) -> Self {
-        let step = src_rate as f64 / dst_rate as f64;
+        let step = src_rate as f64 / dst_rate.max(1) as f64;
         let downsampling = src_rate > dst_rate;
         let cutoff = (dst_rate as f32) * 0.42;
-        let rc = 1.0 / (TAU * cutoff);
+        let rc = 1.0 / (TAU * cutoff.max(1.0));
         let dt = 1.0 / src_rate.max(1) as f32;
         let lp_alpha = (dt / (rc + dt)).clamp(0.05, 1.0);
         Self {
@@ -187,12 +208,14 @@ impl StreamingResampler {
 
     fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if (self.step - 1.0).abs() < 1e-6 {
-            out.extend_from_slice(input);
+            out.extend(input.iter().copied().map(sanitize_sample));
             return;
         }
         for &raw in input {
+            let raw = sanitize_sample(raw);
             let s = if self.downsampling {
-                self.lp_state += self.lp_alpha * (raw - self.lp_state);
+                let next = self.lp_state + self.lp_alpha * (raw - self.lp_state);
+                self.lp_state = sanitize_sample(next);
                 self.lp_state
             } else {
                 raw
@@ -204,7 +227,7 @@ impl StreamingResampler {
             }
             while self.pos <= 1.0 {
                 let interp = self.prev + (s - self.prev) * self.pos as f32;
-                out.push(interp.clamp(-1.0, 1.0));
+                out.push(sanitize_sample(interp));
                 self.pos += self.step;
             }
             self.pos -= 1.0;
@@ -213,10 +236,6 @@ impl StreamingResampler {
     }
 }
 
-/// Real-time 3-band voice energy splitter tuned for VoxaCore's WebGL2 orb shader at 16 kHz:
-/// - `low`:  80–300 Hz   (deep wave swell & breathing scale)
-/// - `mid`:  300–3000 Hz (primary speech ribbon amplitude, ripple speed, filament brightness)
-/// - `high`: 3000–7500 Hz (consonants / sibilance silk edge shimmer)
 struct BandMeter {
     a_low: f32,
     a_high: f32,
@@ -237,7 +256,7 @@ struct BandMeter {
 
 impl BandMeter {
     fn new(sr: f32) -> Self {
-        let coeff = |fc: f32| (1.0 - (-TAU * fc / sr).exp()).clamp(0.001, 0.999);
+        let coeff = |fc: f32| (1.0 - (-TAU * fc / sr.max(1.0)).exp()).clamp(0.001, 0.999);
         Self {
             a_low: coeff(300.0),
             a_high: coeff(3000.0),
@@ -258,11 +277,10 @@ impl BandMeter {
     }
 
     fn feed(&mut self, samples: &[f32]) {
-        for &x in samples {
-            // Cascaded 2-pole crossover filters for crisp separation between 80–300 / 300–3000 / 3000–7500 Hz.
+        for &raw in samples {
+            let x = sanitize_sample(raw);
             self.lp_low_1 += self.a_low * (x - self.lp_low_1);
             self.lp_low_2 += self.a_low * (self.lp_low_1 - self.lp_low_2);
-
             self.lp_high_1 += self.a_high * (x - self.lp_high_1);
             self.lp_high_2 += self.a_high * (self.lp_high_1 - self.lp_high_2);
 
@@ -285,15 +303,21 @@ impl BandMeter {
             self.smooth_mid *= 0.94;
             self.smooth_high *= 0.94;
             return AudioLevel {
-                rms: self.smooth_rms,
-                low: self.smooth_low,
-                mid: self.smooth_mid,
-                high: self.smooth_high,
+                rms: sanitize_sample(self.smooth_rms).max(0.0),
+                low: sanitize_sample(self.smooth_low).max(0.0),
+                mid: sanitize_sample(self.smooth_mid).max(0.0),
+                high: sanitize_sample(self.smooth_high).max(0.0),
             };
         }
         let inv = 1.0 / self.count as f32;
-        // Responsive yet silky-smooth soft-knee gain curve for clear Siri-style voice reactivity.
-        let norm = |sq: f32, gain: f32| ((sq * inv).sqrt() * gain).clamp(0.0, 1.0).powf(0.72);
+        let norm = |sq: f32, gain: f32| {
+            let v = (sq * inv).max(0.0).sqrt() * gain;
+            if v.is_finite() {
+                v.clamp(0.0, 1.0).powf(0.72)
+            } else {
+                0.0
+            }
+        };
         let raw_rms = norm(self.sum_sq, 5.6);
         let raw_low = norm(self.low_sq, 6.0);
         let raw_mid = norm(self.mid_sq, 7.0);
@@ -305,7 +329,6 @@ impl BandMeter {
         self.high_sq = 0.0;
         self.count = 0;
 
-        // Asymmetric EMA at ~60 Hz: vivid fluid attack (0.22), calm lingering release (0.075).
         let blend = |cur: f32, next: f32| {
             let k = if next > cur { 0.22 } else { 0.075 };
             cur + (next - cur) * k
@@ -329,10 +352,98 @@ pub struct CaptureHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+fn open_input_stream(
+    preferred_mic: Option<&str>,
+    raw_tx: SyncSender<Vec<f32>>,
+    device_lost: Arc<AtomicBool>,
+) -> Result<(Stream, u32, usize), String> {
+    let device = find_input_device(preferred_mic)?;
+    let default_cfg = device
+        .default_input_config()
+        .map_err(|e| format!("Failed to read mic config: {e}"))?;
+    let sample_format = default_cfg.sample_format();
+    let stream_cfg: StreamConfig = default_cfg.into();
+    let channels = stream_cfg.channels as usize;
+    let src_rate = stream_cfg.sample_rate.0;
+
+    let err_flag = device_lost;
+    let err_cb = move |err: cpal::StreamError| {
+        crate::logger::log_warn(&format!(
+            "Audio capture stream error (scheduling auto-reconnect): {err}"
+        ));
+        err_flag.store(true, Ordering::SeqCst);
+    };
+
+    let stream: Stream = match sample_format {
+        SampleFormat::F32 => {
+            let tx = raw_tx;
+            device
+                .build_input_stream(
+                    &stream_cfg,
+                    move |data: &[f32], _| push_interleaved(data, channels, &tx),
+                    err_cb,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build f32 input stream: {e}"))?
+        }
+        SampleFormat::I16 => {
+            let tx = raw_tx;
+            device
+                .build_input_stream(
+                    &stream_cfg,
+                    move |data: &[i16], _| push_interleaved(data, channels, &tx),
+                    err_cb,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build i16 input stream: {e}"))?
+        }
+        SampleFormat::U16 => {
+            let tx = raw_tx;
+            device
+                .build_input_stream(
+                    &stream_cfg,
+                    move |data: &[u16], _| push_interleaved(data, channels, &tx),
+                    err_cb,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build u16 input stream: {e}"))?
+        }
+        SampleFormat::I32 => {
+            let tx = raw_tx;
+            device
+                .build_input_stream(
+                    &stream_cfg,
+                    move |data: &[i32], _| push_interleaved(data, channels, &tx),
+                    err_cb,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build i32 input stream: {e}"))?
+        }
+        other => {
+            return Err(format!("Unsupported mic sample format: {other:?}"));
+        }
+    };
+
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start mic stream: {e}"))?;
+
+    crate::logger::log_info(&format!(
+        "Mic stream opened ({channels} ch, {src_rate} Hz, {sample_format:?}) -> {TARGET_SAMPLE_RATE} Hz mono f32"
+    ));
+    Ok((stream, src_rate, channels))
+}
+
 impl CaptureHandle {
+    /// Starts supervised microphone capture with:
+    /// - Automatic reconnection on disconnect/sleep (`500ms -> 1s -> 2s -> 5s max`)
+    /// - `NaN`/`Inf` PCM sanitization + `[-1.0, 1.0]` clamping
+    /// - `std::panic::catch_unwind` worker supervision
+    /// - Zero 60 Hz `on_level` emission when `emit_levels == false` (idle standby)
     pub fn start(
         preferred_mic: Option<String>,
         audio_tx: SyncSender<Vec<f32>>,
+        emit_levels: bool,
         mut on_level: impl FnMut(AudioLevel) + Send + 'static,
         mut on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Self, String> {
@@ -341,144 +452,128 @@ impl CaptureHandle {
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let handle = std::thread::Builder::new()
-            .name("voxacore-audio-capture".to_string())
+            .name("titan-audio-capture".to_string())
             .spawn(move || {
-                let device = match find_input_device(preferred_mic.as_deref()) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let default_cfg = match device.default_input_config() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(format!("Failed to read mic config: {e}")));
-                        return;
-                    }
-                };
-                let sample_format = default_cfg.sample_format();
-                let stream_cfg: StreamConfig = default_cfg.into();
-                let channels = stream_cfg.channels as usize;
-                let src_rate = stream_cfg.sample_rate.0;
-                log::info!(
-                    "Opening mic ({} ch, {} Hz, {:?}) -> {} Hz mono f32 (80Hz HPF + AGC)",
-                    channels,
-                    src_rate,
-                    sample_format,
-                    TARGET_SAMPLE_RATE
-                );
+                let mut first_init_sent = false;
+                let mut backoff_ms: u64 = 500;
 
-                let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
-                let err_cb = |err: cpal::StreamError| {
-                    log::error!("Audio capture stream error: {err}");
-                };
-
-                let stream_res: Result<Stream, cpal::BuildStreamError> = match sample_format {
-                    SampleFormat::F32 => {
-                        let tx = raw_tx.clone();
-                        device.build_input_stream(
-                            &stream_cfg,
-                            move |data: &[f32], _| push_interleaved(data, channels, &tx),
-                            err_cb,
-                            None,
-                        )
-                    }
-                    SampleFormat::I16 => {
-                        let tx = raw_tx.clone();
-                        device.build_input_stream(
-                            &stream_cfg,
-                            move |data: &[i16], _| push_interleaved(data, channels, &tx),
-                            err_cb,
-                            None,
-                        )
-                    }
-                    SampleFormat::U16 => {
-                        let tx = raw_tx.clone();
-                        device.build_input_stream(
-                            &stream_cfg,
-                            move |data: &[u16], _| push_interleaved(data, channels, &tx),
-                            err_cb,
-                            None,
-                        )
-                    }
-                    SampleFormat::I32 => {
-                        let tx = raw_tx.clone();
-                        device.build_input_stream(
-                            &stream_cfg,
-                            move |data: &[i32], _| push_interleaved(data, channels, &tx),
-                            err_cb,
-                            None,
-                        )
-                    }
-                    other => {
-                        let _ = init_tx.send(Err(format!("Unsupported mic sample format: {other:?}")));
-                        return;
-                    }
-                };
-
-                let stream = match stream_res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(format!("Failed to build input stream: {e}")));
-                        return;
-                    }
-                };
-                if let Err(e) = stream.play() {
-                    let _ = init_tx.send(Err(format!("Failed to start mic stream: {e}")));
-                    return;
-                }
-                let _ = init_tx.send(Ok(()));
-
-                let mut resampler = StreamingResampler::new(src_rate, TARGET_SAMPLE_RATE);
-                let mut hpf = HighPassBiquad::new(80.0, TARGET_SAMPLE_RATE as f32);
-                let mut agc = GentleAgc::new();
-                let mut meter = BandMeter::new(TARGET_SAMPLE_RATE as f32);
-                let mut resampled = Vec::with_capacity(CHUNK_SAMPLES * 2);
-                let mut pending = Vec::with_capacity(CHUNK_SAMPLES * 2);
-                let mut last_level_emit = Instant::now();
-                let level_interval = Duration::from_millis(16); // ~60 Hz
-
+                // Supervisor loop keeps audio alive across unexpected panics & device disconnects.
                 while running_clone.load(Ordering::Relaxed) {
-                    match raw_rx.recv_timeout(Duration::from_millis(16)) {
-                        Ok(mono) => {
-                            resampled.clear();
-                            resampler.process(&mono, &mut resampled);
-                            if !resampled.is_empty() {
-                                // 1) 80 Hz high-pass filter removes fan/AC/desk rumble.
-                                for s in resampled.iter_mut() {
-                                    *s = hpf.process_sample(*s);
+                    let pref = preferred_mic.clone();
+                    let tx_out = audio_tx.clone();
+                    let run_ref = running_clone.clone();
+                    let device_lost = Arc::new(AtomicBool::new(false));
+                    let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
+
+                    let opened = open_input_stream(pref.as_deref(), raw_tx, device_lost.clone());
+                    let (stream, src_rate, _ch) = match opened {
+                        Ok(t) => {
+                            backoff_ms = 500;
+                            if !first_init_sent {
+                                first_init_sent = true;
+                                let _ = init_tx.send(Ok(()));
+                            }
+                            t
+                        }
+                        Err(e) => {
+                            if !first_init_sent {
+                                let _ = init_tx.send(Err(e.clone()));
+                                return;
+                            }
+                            crate::logger::log_warn(&format!(
+                                "Mic reconnect failed ({e}); retrying in {backoff_ms}ms"
+                            ));
+                            on_error(e);
+                            let steps = (backoff_ms / 50).max(1);
+                            for _ in 0..steps {
+                                if !run_ref.load(Ordering::Relaxed) {
+                                    return;
                                 }
-                                // 2) Gentle AGC with soft-clipping limiter boosts soft/distant voices cleanly.
-                                agc.process_inplace(&mut resampled);
-                                // 3) 3-band voice meter drives WebGL2 orb waves.
-                                meter.feed(&resampled);
-                                // 4) Feed 40 ms chunks to Silero VAD + TinyASR.
-                                pending.extend_from_slice(&resampled);
-                                while pending.len() >= CHUNK_SAMPLES {
-                                    let chunk: Vec<f32> = pending.drain(..CHUNK_SAMPLES).collect();
-                                    let _ = audio_tx.try_send(chunk);
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            backoff_ms = (backoff_ms * 2).min(5000);
+                            continue;
+                        }
+                    };
+
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut resampler = StreamingResampler::new(src_rate, TARGET_SAMPLE_RATE);
+                        let mut hpf = HighPassBiquad::new(80.0, TARGET_SAMPLE_RATE as f32);
+                        let mut agc = GentleAgc::new();
+                        let mut meter = BandMeter::new(TARGET_SAMPLE_RATE as f32);
+                        let mut resampled = Vec::with_capacity(CHUNK_SAMPLES * 2);
+                        let mut pending = Vec::with_capacity(CHUNK_SAMPLES * 2);
+                        let mut last_level_emit = Instant::now();
+                        let level_interval = Duration::from_millis(16);
+
+                        while run_ref.load(Ordering::Relaxed)
+                            && !device_lost.load(Ordering::Relaxed)
+                        {
+                            match raw_rx.recv_timeout(Duration::from_millis(20)) {
+                                Ok(mono) => {
+                                    resampled.clear();
+                                    resampler.process(&mono, &mut resampled);
+                                    if !resampled.is_empty() {
+                                        for s in resampled.iter_mut() {
+                                            *s = hpf.process_sample(*s);
+                                        }
+                                        agc.process_inplace(&mut resampled);
+                                        if emit_levels {
+                                            meter.feed(&resampled);
+                                        }
+                                        pending.extend_from_slice(&resampled);
+                                        while pending.len() >= CHUNK_SAMPLES {
+                                            let chunk: Vec<f32> =
+                                                pending.drain(..CHUNK_SAMPLES).collect();
+                                            let _ = tx_out.try_send(chunk);
+                                        }
+                                    }
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    crate::logger::log_warn("Audio channel disconnected; reconnecting");
+                                    device_lost.store(true, Ordering::SeqCst);
+                                    break;
                                 }
                             }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            on_error("Microphone stream disconnected".to_string());
-                            break;
-                        }
-                    }
 
-                    if last_level_emit.elapsed() >= level_interval {
-                        last_level_emit = Instant::now();
-                        on_level(meter.snapshot());
+                            if emit_levels && last_level_emit.elapsed() >= level_interval {
+                                last_level_emit = Instant::now();
+                                on_level(meter.snapshot());
+                            }
+                        }
+
+                        if !pending.is_empty() && !device_lost.load(Ordering::Relaxed) {
+                            let _ = tx_out.try_send(pending);
+                        }
+                        if emit_levels {
+                            on_level(AudioLevel::ZERO);
+                        }
+                    }));
+
+                    drop(stream);
+
+                    if res.is_err() {
+                        crate::logger::log_error(
+                            "Audio capture loop panicked; restarting after 1s",
+                        );
+                        std::thread::sleep(Duration::from_secs(1));
+                    } else if device_lost.load(Ordering::Relaxed)
+                        && running_clone.load(Ordering::Relaxed)
+                    {
+                        crate::logger::log_warn(&format!(
+                            "Microphone lost/slept; attempting auto-reconnect in {backoff_ms}ms"
+                        ));
+                        let steps = (backoff_ms / 50).max(1);
+                        for _ in 0..steps {
+                            if !running_clone.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        backoff_ms = (backoff_ms * 2).min(5000);
                     }
                 }
-
-                if !pending.is_empty() {
-                    let _ = audio_tx.send(pending);
-                }
-                on_level(AudioLevel::ZERO);
-                drop(stream);
             })
             .map_err(|e| format!("Failed to spawn audio thread: {e}"))?;
 
@@ -526,9 +621,9 @@ where
     for chunk in data.chunks_exact(channels) {
         let mut sum = 0.0f32;
         for &s in chunk {
-            sum += s.to_sample::<f32>();
+            sum += sanitize_sample(s.to_sample::<f32>());
         }
-        mono.push((sum * inv).clamp(-1.0, 1.0));
+        mono.push(sanitize_sample(sum * inv));
     }
     let _ = tx.try_send(mono);
 }
@@ -536,6 +631,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_replaces_nan_and_inf_and_clamps() {
+        assert_eq!(sanitize_sample(f32::NAN), 0.0);
+        assert_eq!(sanitize_sample(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_sample(f32::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_sample(2.5), 1.0);
+        assert_eq!(sanitize_sample(-3.0), -1.0);
+        assert_eq!(sanitize_sample(0.42), 0.42);
+    }
 
     #[test]
     fn resampler_48k_to_16k_length() {
@@ -568,8 +673,8 @@ mod tests {
         let rms_after = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
         assert!(rms_after > rms_before * 2.0, "before={rms_before} after={rms_after}");
 
-        let mut loud = vec![2.5f32; 512];
+        let mut loud = vec![2.5f32, f32::NAN, f32::INFINITY, -4.0];
         agc.process_inplace(&mut loud);
-        assert!(loud.iter().all(|s| s.abs() <= 1.0));
+        assert!(loud.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }
