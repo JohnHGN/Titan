@@ -1,0 +1,63 @@
+[package]
+name = "titan"
+version = "1.0.0"
+description = "Titan — Floating Offline Siri-Style Live Dictation Orb by Valhalla / AstroMHGN"
+authors = ["Valhalla (AstroMHGN)"]
+edition = "2024"
+rust-version = "1.92"
+
+[lib]
+name = "titan_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+window-vibrancy = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+futures-util = "0.3"
+flate2 = "1"
+sha2 = "0.10"
+hex = "0.4"
+dirs = "6"
+cpal = "0.15"
+log = "0.4"
+env_logger = "0.11"
+
+# Telegram's open-source TinyASR (v10 + tinylid, Zapformer TZF7 + Zipformer TZF3 + Silero VAD v5/v6)
+# Vendored source-only (Apache-2.0) from https://github.com/dkaraush/tinyasr
+# at commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84, with `Options::pause_ms`
+# wired cleanly to adaptive VAD end-of-utterance pause tolerance.
+tinyasr = { path = "vendor/tinyasr" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSView"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
